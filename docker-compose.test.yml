@@ -1,0 +1,58 @@
+# Disposable test services. Never use production credentials or volumes here.
+name: nexus-validation
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: nexus_test
+      POSTGRES_PASSWORD: '${TEST_DB_PASSWORD:?Set TEST_DB_PASSWORD}'
+      POSTGRES_DB: nexus_test
+    ports: ['127.0.0.1:15432:5432']
+    volumes: [pg_test:/var/lib/postgresql/data]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nexus_test -d nexus_test']
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: '${TEST_DB_PASSWORD:?Set TEST_DB_PASSWORD}'
+      MYSQL_DATABASE: nexus_test
+    ports: ['127.0.0.1:13306:3306']
+    volumes: [mysql_test:/var/lib/mysql]
+    healthcheck:
+      test: ['CMD-SHELL', 'MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysql -uroot -e "SELECT 1"']
+      interval: 3s
+      timeout: 3s
+      retries: 40
+  redis:
+    image: redis:7-alpine
+    ports: ['127.0.0.1:16379:6379']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  gateway:
+    profiles: [app]
+    build: .
+    image: nexus-ai:validation
+    ports: ['127.0.0.1:3110:3000']
+    environment:
+      SQL_DSN: 'postgresql://nexus_test:${TEST_DB_PASSWORD:?Set TEST_DB_PASSWORD}@postgres:5432/nexus_test?sslmode=disable'
+      REDIS_CONN_STRING: redis://redis:6379/0
+      SESSION_SECRET: '${TEST_SESSION_SECRET:?Set TEST_SESSION_SECRET}'
+      SESSION_COOKIE_SECURE: 'false'
+      BATCH_UPDATE_ENABLED: 'false'
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q -O /dev/null http://127.0.0.1:3000/api/status']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+volumes:
+  pg_test:
+  mysql_test:

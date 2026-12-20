@@ -1,0 +1,98 @@
+# Independent Nexus deployment. Original upstream compose remains available.
+name: nexus-ai
+x-logging: &logging
+  driver: json-file
+  options: {max-size: '10m', max-file: '5'}
+services:
+  gateway:
+    image: '${NEXUS_IMAGE:?Set an immutable Nexus release image tag}'
+    build:
+      context: .
+      args:
+        VITE_NEXUS_CONTACT_URL: '${NEXUS_CONTACT_URL:-}'
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    environment:
+      SQL_DSN: 'postgresql://nexus:${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD}@postgres:5432/nexus?sslmode=disable'
+      REDIS_CONN_STRING: redis://redis:6379/0
+      SESSION_SECRET: '${NEXUS_SESSION_SECRET:?Set NEXUS_SESSION_SECRET}'
+      CRYPTO_SECRET: '${NEXUS_CRYPTO_SECRET:?Set persistent NEXUS_CRYPTO_SECRET}'
+      SESSION_COOKIE_SECURE: 'true'
+      SESSION_COOKIE_TRUSTED_URL: '${NEXUS_PUBLIC_ORIGIN:?Set exact HTTPS origin}'
+      TRUSTED_PROXIES: '${NEXUS_PROXY_SUBNET:-172.29.80.0/28}'
+      BATCH_UPDATE_ENABLED: 'false'
+      ERROR_LOG_ENABLED: 'true'
+      GIN_MODE: release
+      NODE_NAME: nexus-primary
+      TZ: Asia/Shanghai
+    volumes: [gateway_data:/data]
+    networks: [edge, backend]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      # Liveness only; dependency readiness is checked separately.
+      test: ['CMD-SHELL', 'wget -q -O /dev/null http://127.0.0.1:3000/api/status']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+  nginx:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    logging: *logging
+    ports: ['${NEXUS_BIND_ADDRESS:-127.0.0.1}:${NEXUS_HTTPS_PORT:-8443}:443']
+    environment:
+      NEXUS_DOMAIN: '${NEXUS_DOMAIN:?Set public hostname without scheme or port}'
+    volumes:
+      - ./deploy/nginx/nexus.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - '${NEXUS_TLS_DIR:?Set absolute TLS certificate directory}:/etc/nginx/tls:ro'
+    networks: [edge]
+    depends_on:
+      gateway: {condition: service_healthy}
+    healthcheck:
+      test: ['CMD-SHELL', 'nginx -t']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: '${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD}'
+      POSTGRES_DB: nexus
+    volumes: [pg_data:/var/lib/postgresql/data]
+    networks: [backend]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nexus -d nexus']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *logging
+    command: ['redis-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction']
+    volumes: [redis_data:/data]
+    networks: [backend]
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+networks:
+  edge:
+    ipam:
+      config: [{subnet: '${NEXUS_PROXY_SUBNET:-172.29.80.0/28}'}]
+  backend:
+    internal: true
+volumes:
+  gateway_data:
+  pg_data:
+  redis_data:

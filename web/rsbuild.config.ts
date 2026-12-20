@@ -53,6 +53,23 @@ export default defineConfig(({ envMode }) => {
       },
     },
     source: {
+      define: {
+        'import.meta.env.VITE_NEXUS_CONTACT_URL': JSON.stringify(
+          process.env.VITE_NEXUS_CONTACT_URL ??
+            env.rawPublicVars.VITE_NEXUS_CONTACT_URL ??
+            ''
+        ),
+        'import.meta.env.VITE_NEXUS_BRAND': JSON.stringify(
+          process.env.VITE_NEXUS_BRAND ??
+            env.rawPublicVars.VITE_NEXUS_BRAND ??
+            'true'
+        ),
+        'import.meta.env.VITE_NEXUS_HOME': JSON.stringify(
+          process.env.VITE_NEXUS_HOME ??
+            env.rawPublicVars.VITE_NEXUS_HOME ??
+            'brand'
+        ),
+      },
       entry: {
         index: './src/main.tsx',
       },

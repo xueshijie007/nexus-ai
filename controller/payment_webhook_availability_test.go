@@ -1,16 +1,22 @@
 package controller
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/QuantumNous/new-api/common"
@@ -21,7 +27,105 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/stripe/stripe-go/v81/webhook"
+	"gorm.io/gorm"
 )
+
+func TestStripeWebhookRetriesFailedCreditAndAcknowledgesDuplicates(t *testing.T) {
+	dialects := []struct{ kind, env string }{{"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}}
+	if runtime.GOOS != "windows" {
+		dialects = append([]struct{ kind, env string }{{"sqlite", ""}}, dialects...)
+	}
+	for _, dialect := range dialects {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("isolated database DSN not configured")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.SubscriptionOrder{}, &model.Log{}))
+			confirmPaymentComplianceForTest(t)
+			oldAPI, oldSecret, oldPrice := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+			t.Cleanup(func() {
+				setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = oldAPI, oldSecret, oldPrice
+			})
+			setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "local-test-api", "local-test-webhook", "local-price"
+			router := gin.New()
+			router.POST("/stripe", StripeWebhook)
+			for eventIndex, eventType := range []string{"checkout.session.completed", "checkout.session.async_payment_succeeded"} {
+				t.Run(eventType, func(t *testing.T) {
+					user := model.User{Username: "credituser" + strconv.Itoa(eventIndex), Password: "unused", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "stripe-aff-" + strconv.Itoa(eventIndex)}
+					require.NoError(t, db.Create(&user).Error)
+					order := model.TopUp{UserId: user.Id, TradeNo: "local-stripe-order-" + strconv.Itoa(eventIndex), Amount: 1, Money: 1, PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}
+					require.NoError(t, db.Create(&order).Error)
+					payload, err := common.Marshal(map[string]any{"id": "evt_local", "object": "event", "type": eventType, "data": map[string]any{"object": map[string]any{"status": "complete", "payment_status": "paid", "client_reference_id": order.TradeNo, "customer": "cus_local", "amount_total": 100, "currency": "usd"}}})
+					require.NoError(t, err)
+					for _, phase := range []string{"database-failure", "retry", "duplicate"} {
+						if phase == "database-failure" {
+							require.NoError(t, db.Callback().Update().Before("gorm:update").Register("local-test-credit-failure", func(tx *gorm.DB) { tx.AddError(errors.New("local database failure")) }))
+						}
+						signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: payload, Secret: setting.StripeWebhookSecret, Timestamp: time.Now()})
+						request := httptest.NewRequest(http.MethodPost, "/stripe", bytes.NewReader(payload))
+						request.Header.Set("Stripe-Signature", signed.Header)
+						response := httptest.NewRecorder()
+						router.ServeHTTP(response, request)
+						var actualUser model.User
+						require.NoError(t, db.First(&actualUser, user.Id).Error)
+						var actualOrder model.TopUp
+						require.NoError(t, db.First(&actualOrder, order.Id).Error)
+						if phase == "database-failure" {
+							require.NoError(t, db.Callback().Update().Remove("local-test-credit-failure"))
+							assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+							assert.Zero(t, actualUser.Quota)
+							assert.Equal(t, common.TopUpStatusPending, actualOrder.Status)
+						} else {
+							assert.Equal(t, http.StatusOK, response.Code)
+							assert.Equal(t, int(common.QuotaPerUnit), actualUser.Quota)
+							assert.Equal(t, common.TopUpStatusSuccess, actualOrder.Status)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestPaymentWebhookLogsExcludeRequestSecrets(t *testing.T) {
+	setupEpayCallbackTest(t)
+	operation_setting.EpayKey = "local-test-key"
+	operation_setting.GetPaymentSetting().EpaySignType = operation_setting.EpaySignTypeMD5
+	oldAPI, oldSecret, oldPrice := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+	oldWriter, oldErrorWriter := gin.DefaultWriter, gin.DefaultErrorWriter
+	t.Cleanup(func() {
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = oldAPI, oldSecret, oldPrice
+		gin.DefaultWriter, gin.DefaultErrorWriter = oldWriter, oldErrorWriter
+	})
+	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "local-test-api", "local-test-webhook", "local-price"
+	for _, tc := range []struct {
+		name, path, contentType, body string
+		handler                       gin.HandlerFunc
+		status                        int
+	}{
+		{"stripe", "/stripe", "application/json", `{"customer_email":"private-marker@example.invalid"}`, StripeWebhook, http.StatusBadRequest},
+		{"epay", "/epay", "application/x-www-form-urlencoded", "sign=private-signature-marker&name=private-body-marker", EpayNotify, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			gin.DefaultWriter, gin.DefaultErrorWriter = &logs, &logs
+			router := gin.New()
+			router.POST(tc.path, tc.handler)
+			request := httptest.NewRequest(http.MethodPost, tc.path+"?secret=private-query-marker", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", tc.contentType)
+			request.Header.Set("Stripe-Signature", "private-signature-marker")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			assert.Equal(t, tc.status, response.Code)
+			assert.NotEmpty(t, logs.String(), "retain operational context")
+			for _, value := range []string{"private-marker@example.invalid", "private-signature-marker", "private-body-marker", "private-query-marker"} {
+				assert.NotContains(t, logs.String(), value)
+			}
+		})
+	}
+}
 
 func confirmPaymentComplianceForTest(t *testing.T) {
 	t.Helper()

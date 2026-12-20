@@ -1,0 +1,47 @@
+# Isolated local PostgreSQL + Redis environment. No production hosts or volumes.
+# Supply BRAND_DB_PASSWORD and BRAND_SESSION_SECRET via an ignored local env file.
+name: nexus-brand-ui
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: nexus-brand-ui:local
+    ports:
+      - '127.0.0.1:3100:3000'
+    environment:
+      SQL_DSN: 'postgresql://nexus:${BRAND_DB_PASSWORD:?Set BRAND_DB_PASSWORD}@postgres:5432/nexus_ui?sslmode=disable'
+      REDIS_CONN_STRING: redis://redis:6379/0
+      SESSION_SECRET: '${BRAND_SESSION_SECRET:?Set BRAND_SESSION_SECRET}'
+      SESSION_COOKIE_SECURE: 'false'
+      TZ: Asia/Shanghai
+    volumes:
+      - gateway_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: '${BRAND_DB_PASSWORD:?Set BRAND_DB_PASSWORD}'
+      POSTGRES_DB: nexus_ui
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nexus -d nexus_ui']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  gateway_data:
+  postgres_data:
